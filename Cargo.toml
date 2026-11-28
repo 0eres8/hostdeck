@@ -1,6 +1,6 @@
 [package]
 name = "hostdeck"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "SSH, RDP and VNC connection manager with SFTP file transfer"
 license = "MIT"
@@ -50,6 +50,7 @@ assets = [
     ["assets/hostdeck.desktop", "usr/share/applications/", "644"],
     ["assets/hostdeck.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
     ["README.md", "usr/share/doc/hostdeck/", "644"],
+    ["APPINFO.md", "usr/share/doc/hostdeck/", "644"],
     ["assets/fonts/Inter-LICENSE.txt", "usr/share/doc/hostdeck/", "644"],
     ["assets/fonts/JetBrainsMono-LICENSE.txt", "usr/share/doc/hostdeck/", "644"],
 ]

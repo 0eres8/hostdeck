@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Hostdeck
-GenericName=SSH and RDP Connection Manager
-Comment=Organize and open SSH terminals and remote desktops
+GenericName=SSH, RDP and VNC Connection Manager
+Comment=Organize and open SSH terminals, remote desktops and file transfers
 Exec=hostdeck
 Icon=hostdeck
 Terminal=false
 Categories=Network;RemoteAccess;System;
-Keywords=ssh;rdp;remote;desktop;terminal;sessions;mobaxterm;
+Keywords=ssh;rdp;vnc;sftp;scp;remote;desktop;terminal;sessions;files;mobaxterm;
 StartupWMClass=hostdeck

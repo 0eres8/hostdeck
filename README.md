@@ -24,6 +24,11 @@ Then start **Hostdeck** from the applications menu, or run `hostdeck`.
 Passwords are stored in the desktop keyring (GNOME Keyring on Ubuntu), never in the
 session file. Sessions live in `~/.config/hostdeck/hostdeck.toml` (owner-only permissions).
 
+## Under the hood
+
+[APPINFO.md](APPINFO.md) lists everything Hostdeck uses — dependencies, the programs it
+runs, the files it writes, how to build and package it, and how releases are made.
+
 ## Building from source
 
 ```bash
