@@ -17,7 +17,11 @@ use crate::model::{self, Protocol, Session, Store};
 use crate::rdp::{self, RdpSession};
 use crate::rdp_view::RdpView;
 use crate::secrets;
+use crate::sftp::{self, SftpSession};
+use crate::sftp_view::SftpView;
 use crate::terminal::Terminal;
+use crate::vnc::{self, VncSession};
+use crate::vnc_view::VncView;
 use dialogs::{Confirm, CredentialManager, Editor, FolderDialog, ImportDialog, PasswordPrompt};
 use theme::Palette;
 
@@ -26,8 +30,12 @@ pub enum TabKind {
     Terminal(Box<Terminal>),
     /// A remote desktop shown inside the tab by the built-in client.
     Desktop(Box<RdpView>),
+    /// A remote screen shown inside the tab by the built-in VNC client.
+    Vnc(Box<VncView>),
     /// A remote desktop in a separate FreeRDP window.
     Rdp(RdpTab),
+    /// Files on the remote computer, over SFTP.
+    Files(Box<SftpView>),
 }
 
 pub struct RdpTab {
@@ -48,6 +56,7 @@ impl Tab {
     fn title(&self) -> String {
         match &self.kind {
             TabKind::Home => "Home".into(),
+            TabKind::Files(_) => format!("{} files", self.session.display_name()),
             _ => self.session.display_name(),
         }
     }
@@ -57,6 +66,8 @@ impl Tab {
             TabKind::Home => false,
             TabKind::Terminal(t) => t.is_running(),
             TabKind::Desktop(d) => d.is_running(),
+            TabKind::Vnc(v) => v.is_running(),
+            TabKind::Files(f) => f.is_running(),
             TabKind::Rdp(r) => r.process.as_ref().is_some_and(|p| p.exit_status().is_none()),
         }
     }
@@ -160,10 +171,13 @@ impl App {
 
     /// Username and saved password for a session, resolving shared credentials.
     pub(crate) fn login_for(&self, s: &Session) -> (String, Option<String>) {
+        // An empty stored password counts as none, so the prompt appears instead of a
+        // login attempt that is bound to fail.
+        let stored = |key: String| secrets::get(&key).filter(|p| !p.is_empty());
         if let Some(cred) = s.credential.and_then(|id| self.store.credential(id)) {
-            return (cred.username.clone(), secrets::get(&cred.password_key()));
+            return (cred.username.clone(), stored(cred.password_key()));
         }
-        let password = if s.save_password { secrets::get(&s.password_key()) } else { None };
+        let password = if s.save_password { stored(s.password_key()) } else { None };
         (s.username.clone(), password)
     }
 
@@ -193,10 +207,51 @@ impl App {
         let password = password.or(saved);
         match session.protocol {
             Protocol::Ssh => self.open_ssh(ctx, session, password),
-            Protocol::Rdp => match password {
-                Some(pw) => self.open_rdp(ctx, session, &username, pw, None),
+            // A remote desktop needs its password up front: there is no terminal to ask in.
+            Protocol::Rdp | Protocol::Vnc => match password {
+                Some(pw) => self.open_screen(ctx, session, &username, pw, None),
                 None => self.prompt = Some(PasswordPrompt::new(session, username, None)),
             },
+        }
+    }
+
+    /// Open a tab with the files of an SSH session, over SFTP.
+    pub(crate) fn connect_files(&mut self, ctx: &egui::Context, id: Uuid) {
+        if let Some(s) = self.store.session_mut(id) {
+            s.touch();
+            let session = s.clone();
+            self.save();
+            self.open_files(ctx, session, None, None);
+        }
+    }
+
+    /// Start, or restart in `tab`, the file transfer session of an SSH host.
+    pub(crate) fn open_files(&mut self, ctx: &egui::Context, session: Session, password: Option<String>, tab: Option<u64>) {
+        if session.host.trim().is_empty() {
+            self.toast_error("This session has no host.");
+            return;
+        }
+        let (username, saved) = self.login_for(&session);
+        let password = password.or(saved);
+        let params = sftp::Params {
+            program: launch::ssh_client(),
+            args: launch::sftp_args(&session, &username, password.is_some()),
+            password: password.clone(),
+            askpass: self.store_path.with_file_name("hostdeck-askpass.sh"),
+            download_dir: dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default()),
+        };
+        match SftpSession::spawn(params, ctx.clone()) {
+            Ok(session_handle) => {
+                let kind = TabKind::Files(Box::new(SftpView::new(session_handle)));
+                match tab.and_then(|id| self.tabs.iter_mut().find(|t| t.id == id)) {
+                    Some(t) => {
+                        t.kind = kind;
+                        t.password = password;
+                    }
+                    None => self.push_tab(session, password, kind),
+                }
+            }
+            Err(e) => self.toast_error(format!("Could not start the file transfer: {e}")),
         }
     }
 
@@ -250,24 +305,36 @@ impl App {
             .map_err(|e| format!("Could not start the RDP session: {e}"))
     }
 
-    /// Open an RDP tab, or reconnect the RDP session of an existing tab.
-    pub(crate) fn open_rdp(&mut self, ctx: &egui::Context, session: Session, username: &str, password: String, tab: Option<u64>) {
+    fn spawn_vnc(&self, ctx: &egui::Context, session: &Session, password: &str) -> Result<VncView, String> {
+        let params = vnc::Params {
+            host: session.host.trim().to_string(),
+            port: model::vnc_port(Protocol::Vnc, if session.port == 0 { 5900 } else { session.port }),
+            password: password.to_string(),
+            shared: session.vnc.shared,
+            view_only: session.vnc.view_only,
+            clipboard: session.vnc.clipboard,
+        };
+        VncSession::spawn(params, ctx.clone())
+            .map(VncView::new)
+            .map_err(|e| format!("Could not start the VNC session: {e}"))
+    }
+
+    /// Open a remote screen tab, or reconnect the session of an existing tab.
+    pub(crate) fn open_screen(&mut self, ctx: &egui::Context, session: Session, username: &str, password: String, tab: Option<u64>) {
         let mut session = session;
         if session.credential.is_none() {
             session.username = username.to_string();
         }
+        if session.protocol == Protocol::Vnc {
+            match self.spawn_vnc(ctx, &session, &password) {
+                Ok(view) => self.replace_tab(session, password, TabKind::Vnc(Box::new(view)), tab),
+                Err(e) => self.toast_error(e),
+            }
+            return;
+        }
         if session.rdp.embedded {
             match self.spawn_desktop(ctx, &session, username, &password) {
-                Ok(view) => {
-                    let kind = TabKind::Desktop(Box::new(view));
-                    match tab.and_then(|id| self.tabs.iter_mut().find(|t| t.id == id)) {
-                        Some(t) => {
-                            t.kind = kind;
-                            t.password = Some(password);
-                        }
-                        None => self.push_tab(session, Some(password), kind),
-                    }
-                }
+                Ok(view) => self.replace_tab(session, password, TabKind::Desktop(Box::new(view)), tab),
                 Err(e) => self.toast_error(e),
             }
             return;
@@ -278,12 +345,17 @@ impl App {
             Err(e) => (None, Some(e)),
         };
         let kind = RdpTab { process, started: Instant::now(), error, user_disconnected: false };
+        self.replace_tab(session, password, TabKind::Rdp(kind), tab);
+    }
+
+    /// Put a freshly started session in `tab`, or in a new tab when there is none.
+    fn replace_tab(&mut self, session: Session, password: String, kind: TabKind, tab: Option<u64>) {
         match tab.and_then(|id| self.tabs.iter_mut().find(|t| t.id == id)) {
             Some(t) => {
-                t.kind = TabKind::Rdp(kind);
+                t.kind = kind;
                 t.password = Some(password);
             }
-            None => self.push_tab(session, Some(password), TabKind::Rdp(kind)),
+            None => self.push_tab(session, Some(password), kind),
         }
     }
 
@@ -292,15 +364,20 @@ impl App {
         let session = tab.session.clone();
         let password = tab.password.clone();
         let id = tab.id;
+        // A file transfer tab keeps being a file transfer tab, whatever its protocol says.
+        if matches!(tab.kind, TabKind::Files(_)) {
+            self.open_files(ctx, session, password, Some(id));
+            return;
+        }
         match session.protocol {
             Protocol::Ssh => match self.spawn_ssh(ctx, &session, password) {
                 Ok(t) => self.tabs[index].kind = TabKind::Terminal(Box::new(t)),
                 Err(e) => self.toast_error(e),
             },
-            Protocol::Rdp => {
+            Protocol::Rdp | Protocol::Vnc => {
                 let (username, _) = self.login_for(&session);
                 match password {
-                    Some(pw) => self.open_rdp(ctx, session, &username, pw, Some(id)),
+                    Some(pw) => self.open_screen(ctx, session, &username, pw, Some(id)),
                     None => self.prompt = Some(PasswordPrompt::new(session, username, Some(id))),
                 }
             }
@@ -308,18 +385,38 @@ impl App {
     }
 
     pub(crate) fn duplicate_tab(&mut self, ctx: &egui::Context, index: usize) {
-        if let Some(tab) = self.tabs.get(index) {
-            let session = tab.session.clone();
-            let password = tab.password.clone();
-            match session.protocol {
-                Protocol::Ssh => self.open_ssh(ctx, session, password),
-                Protocol::Rdp => {
-                    let (username, _) = self.login_for(&session);
-                    match password {
-                        Some(pw) => self.open_rdp(ctx, session, &username, pw, None),
-                        None => self.prompt = Some(PasswordPrompt::new(session, username, None)),
+        let Some(tab) = self.tabs.get(index) else { return };
+        let session = tab.session.clone();
+        let password = tab.password.clone();
+        if matches!(tab.kind, TabKind::Files(_)) {
+            self.open_files(ctx, session, password, None);
+            return;
+        }
+        match session.protocol {
+            Protocol::Ssh => self.open_ssh(ctx, session, password),
+            Protocol::Rdp | Protocol::Vnc => {
+                let (username, _) = self.login_for(&session);
+                match password {
+                    Some(pw) => self.open_screen(ctx, session, &username, pw, None),
+                    None => self.prompt = Some(PasswordPrompt::new(session, username, None)),
+                }
+            }
+        }
+    }
+
+    /// Keep every tab up to date, not only the visible one, so a session that ends in the
+    /// background loses its "connected" dot and the status bar count stays right.
+    fn poll_tabs(&mut self, ctx: &egui::Context) {
+        let theme = self.palette.terminal.clone();
+        for tab in &mut self.tabs {
+            match &mut tab.kind {
+                TabKind::Terminal(t) => t.poll(ctx, &theme),
+                TabKind::Rdp(r) => {
+                    if let Some(p) = r.process.as_mut() {
+                        p.poll();
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -478,6 +575,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_tabs(&ctx);
         self.top_bar(ui);
         self.status_bar(ui);
         self.sidebar(ui);

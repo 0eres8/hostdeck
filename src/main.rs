@@ -1,13 +1,18 @@
-//! Hostdeck: a modern SSH and RDP connection manager for Linux.
+//! Hostdeck: a modern SSH, RDP and VNC connection manager for Linux.
 
 mod import;
 mod launch;
 mod model;
 mod rdp;
 mod rdp_view;
+mod screen;
 mod secrets;
+mod sftp;
+mod sftp_view;
 mod terminal;
 mod ui;
+mod vnc;
+mod vnc_view;
 
 use eframe::egui;
 

@@ -16,13 +16,17 @@ pub enum Protocol {
     #[default]
     Ssh,
     Rdp,
+    Vnc,
 }
+
+pub const PROTOCOLS: [Protocol; 3] = [Protocol::Ssh, Protocol::Rdp, Protocol::Vnc];
 
 impl Protocol {
     pub fn label(self) -> &'static str {
         match self {
             Protocol::Ssh => "SSH",
             Protocol::Rdp => "RDP",
+            Protocol::Vnc => "VNC",
         }
     }
 
@@ -30,6 +34,7 @@ impl Protocol {
         match self {
             Protocol::Ssh => 22,
             Protocol::Rdp => 3389,
+            Protocol::Vnc => 5900,
         }
     }
 }
@@ -157,6 +162,23 @@ impl Default for RdpOptions {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct VncOptions {
+    /// Watch without sending keyboard or mouse input.
+    pub view_only: bool,
+    /// Let other viewers stay connected instead of taking the screen over.
+    pub shared: bool,
+    /// Share copied text with the remote screen.
+    pub clipboard: bool,
+}
+
+impl Default for VncOptions {
+    fn default() -> Self {
+        Self { view_only: false, shared: true, clipboard: true }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Session {
     pub id: Uuid,
     pub name: String,
@@ -175,6 +197,7 @@ pub struct Session {
     pub notes: String,
     pub ssh: SshOptions,
     pub rdp: RdpOptions,
+    pub vnc: VncOptions,
     pub last_used: Option<u64>,
     pub use_count: u32,
 }
@@ -196,6 +219,7 @@ impl Default for Session {
             notes: String::new(),
             ssh: SshOptions::default(),
             rdp: RdpOptions::default(),
+            vnc: VncOptions::default(),
             last_used: None,
             use_count: 0,
         }
@@ -408,11 +432,20 @@ impl Store {
     }
 }
 
-/// Parse quick-connect input such as `alice@db1:2222`, `ssh://db1` or `rdp://admin@win01`.
+/// Parse quick-connect input such as `alice@db1:2222`, `ssh://db1`, `rdp://admin@win01`
+/// or `vnc://lab1:1`.
 pub fn quick_session(input: &str) -> Option<Session> {
     let input = input.trim();
     let lower = input.to_lowercase();
-    let (protocol, rest) = [("rdp://", Protocol::Rdp), ("rdp ", Protocol::Rdp), ("ssh://", Protocol::Ssh), ("ssh ", Protocol::Ssh)]
+    let prefixes = [
+        ("rdp://", Protocol::Rdp),
+        ("rdp ", Protocol::Rdp),
+        ("vnc://", Protocol::Vnc),
+        ("vnc ", Protocol::Vnc),
+        ("ssh://", Protocol::Ssh),
+        ("ssh ", Protocol::Ssh),
+    ];
+    let (protocol, rest) = prefixes
         .iter()
         .find(|(prefix, _)| lower.starts_with(prefix))
         .map(|(prefix, p)| (*p, input[prefix.len()..].trim()))
@@ -436,8 +469,17 @@ pub fn quick_session(input: &str) -> Option<Session> {
     let mut s = Session::new(protocol, "");
     s.host = host;
     s.username = user;
-    s.port = port.unwrap_or(protocol.default_port());
+    s.port = port.map(|p| vnc_port(protocol, p)).unwrap_or(protocol.default_port());
     Some(s)
+}
+
+/// VNC viewers address a screen by its display number: `lab1:1` is port 5901. Anything
+/// below 100 is read as a display number, as in every other VNC client.
+pub fn vnc_port(protocol: Protocol, port: u16) -> u16 {
+    match protocol {
+        Protocol::Vnc if port < 100 => 5900 + port,
+        _ => port,
+    }
 }
 
 pub fn join_folder(parent: &str, child: &str) -> String {
@@ -516,6 +558,11 @@ mod tests {
         assert_eq!((s.protocol, s.host.as_str(), s.port), (Protocol::Rdp, "win01", 3389));
         let s = quick_session("ssh [fe80::1]:22").unwrap();
         assert_eq!(s.host, "fe80::1");
+        // VNC display numbers become ports, as in any other VNC client.
+        let s = quick_session("vnc://lab1:1").unwrap();
+        assert_eq!((s.protocol, s.host.as_str(), s.port), (Protocol::Vnc, "lab1", 5901));
+        assert_eq!(quick_session("vnc lab1").unwrap().port, 5900);
+        assert_eq!(quick_session("vnc://lab1:5903").unwrap().port, 5903);
         assert!(quick_session("").is_none());
         assert!(quick_session("db1:notaport").is_none());
     }
@@ -530,6 +577,22 @@ mod tests {
         let text = toml::to_string_pretty(&store).unwrap();
         let back: Store = toml::from_str(&text).unwrap();
         assert_eq!(back.sessions, store.sessions);
+    }
+
+    #[test]
+    fn vnc_sessions_keep_their_options() {
+        let mut s = Session::new(Protocol::Vnc, "Lab");
+        assert_eq!(s.port, 5900);
+        s.host = "lab1".into();
+        s.vnc.view_only = true;
+        s.vnc.shared = false;
+        let mut store = Store::default();
+        store.sessions.push(s);
+        let back: Store = toml::from_str(&toml::to_string_pretty(&store).unwrap()).unwrap();
+        assert_eq!(back.sessions, store.sessions);
+        // A session written before VNC existed still loads, with the usual defaults.
+        let old: Store = toml::from_str("[[sessions]]\nprotocol = \"ssh\"\nhost = \"db1\"\n").unwrap();
+        assert!(old.sessions[0].vnc.shared && old.sessions[0].vnc.clipboard && !old.sessions[0].vnc.view_only);
     }
 
     #[test]

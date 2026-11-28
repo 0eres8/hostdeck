@@ -223,6 +223,12 @@ impl Terminal {
         self.exit_code.is_none()
     }
 
+    /// Process pending terminal events without drawing, so a tab that is not visible still
+    /// notices that its program exited.
+    pub fn poll(&mut self, ctx: &egui::Context, theme: &TermTheme) {
+        self.pump(ctx, theme);
+    }
+
     fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         let _ = self.sender.send(Msg::Input(bytes.into()));
     }
@@ -402,7 +408,7 @@ impl Terminal {
                 egui::Event::Paste(text) if self.is_running() => self.paste(&text),
                 egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
                     if !self.is_running() {
-                        if key == Key::R {
+                        if key == Key::R && !(m.ctrl || m.alt || m.command) {
                             out.reconnect = true;
                         }
                         continue;

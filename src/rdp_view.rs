@@ -5,13 +5,14 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Color32, ColorImage, CursorIcon, EventFilter, Key, MouseWheelUnit, PointerButton, Pos2, Rect, Sense,
-    TextureHandle, TextureOptions, Vec2,
+    self, Color32, CursorIcon, EventFilter, Key, MouseWheelUnit, PointerButton, Pos2, Rect, Sense, TextureHandle,
+    Vec2,
 };
 use ironrdp::input::{Database, MouseButton, MousePosition, Operation, WheelRotations};
 use ironrdp::pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 
 use crate::rdp::{Input, Phase, RdpSession};
+use crate::screen::{fit, update_texture};
 
 /// Wait this long after the view stops changing size before resizing the remote desktop.
 const RESIZE_SETTLE: Duration = Duration::from_millis(300);
@@ -81,7 +82,7 @@ impl RdpView {
         ui.painter().rect_filled(outer, 0.0, background);
 
         self.report_size(&ctx, outer, ppp, scale);
-        self.update_texture(&ctx);
+        update_texture(&mut self.texture, "rdp-desktop", &mut self.session.shared().frame, &ctx);
         if let Some(text) = self.session.shared().remote_clipboard.take() {
             ctx.copy_text(text);
         }
@@ -151,32 +152,6 @@ impl RdpView {
         self.sent_size = Some(size);
         self.pending_size = None;
         self.session.send(Input::Resize { width, height, scale });
-    }
-
-    fn update_texture(&mut self, ctx: &egui::Context) {
-        let mut shared = self.session.shared();
-        let f = &mut shared.frame;
-        if f.width == 0 || f.height == 0 {
-            return;
-        }
-        let options = TextureOptions::LINEAR;
-        match &mut self.texture {
-            Some(t) if t.size() == [f.width, f.height] => {
-                if let Some([x, y, w, h]) = f.dirty.take() {
-                    let mut region = Vec::with_capacity(w * h * 4);
-                    for row in y..y + h {
-                        let start = (row * f.width + x) * 4;
-                        region.extend_from_slice(&f.pixels[start..start + w * 4]);
-                    }
-                    t.set_partial([x, y], ColorImage::from_rgba_unmultiplied([w, h], &region), options);
-                }
-            }
-            _ => {
-                let image = ColorImage::from_rgba_unmultiplied([f.width, f.height], &f.pixels);
-                self.texture = Some(ctx.load_texture("rdp-desktop", image, options));
-                f.dirty = None;
-            }
-        }
     }
 
     fn handle_input(&mut self, ui: &egui::Ui, response: &egui::Response, image: Rect, remote: Vec2, focused: bool) {
@@ -277,16 +252,6 @@ impl RdpView {
             self.session.send(Input::Events(events));
         }
     }
-}
-
-/// The largest rect with the image's aspect ratio that fits in `outer`, centered and aligned
-/// to physical pixels.
-fn fit(outer: Rect, image: Vec2, ppp: f32) -> Rect {
-    let s = (outer.width() / image.x).min(outer.height() / image.y);
-    let size = image * s;
-    let min = outer.center() - size / 2.0;
-    let snap = |v: f32| (v * ppp).round() / ppp;
-    Rect::from_min_size(Pos2::new(snap(min.x), snap(min.y)), size)
 }
 
 fn mouse_button(b: PointerButton) -> Option<(u8, MouseButton)> {
@@ -479,16 +444,5 @@ mod tests {
         assert_eq!(view.phase(), Phase::Connected, "{:?}", view.log_lines());
         assert!(view.keys_down.is_empty());
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn image_fits_and_keeps_its_shape() {
-        let outer = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 500.0));
-        let r = fit(outer, Vec2::new(800.0, 600.0), 1.0);
-        assert!((r.height() - 500.0).abs() < 0.01);
-        assert!((r.width() / r.height() - 800.0 / 600.0).abs() < 0.01);
-        assert!((r.center().x - 500.0).abs() < 1.0);
-        // Same size as the view: drawn 1:1.
-        assert_eq!(fit(outer, Vec2::new(1000.0, 500.0), 1.0), outer);
     }
 }

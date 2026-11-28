@@ -36,6 +36,8 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::model::CertPolicy;
+use crate::screen::{log, Shared};
+pub use crate::screen::{End, Phase};
 
 /// Everything needed to open one connection.
 pub struct Params {
@@ -60,60 +62,6 @@ pub enum Input {
     Disconnect,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct End {
-    /// The session ended normally (logoff, disconnect) rather than failing.
-    pub normal: bool,
-    pub headline: String,
-    pub detail: Option<String>,
-    /// Fingerprint of a server certificate the user can choose to trust.
-    pub untrusted_cert: Option<String>,
-}
-
-impl End {
-    fn normal(headline: &str, detail: Option<&str>) -> Self {
-        Self { normal: true, headline: headline.into(), detail: detail.map(Into::into), untrusted_cert: None }
-    }
-
-    fn failed(detail: impl Into<String>) -> Self {
-        Self { normal: false, headline: "Connection failed".into(), detail: Some(detail.into()), untrusted_cert: None }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Phase {
-    Connecting,
-    Connected,
-    Ended(End),
-}
-
-/// The remote desktop image as RGBA pixels, with the area changed since the UI last looked.
-#[derive(Default)]
-pub struct Frame {
-    pub width: usize,
-    pub height: usize,
-    pub pixels: Vec<u8>,
-    /// Changed area as `[x, y, width, height]`.
-    pub dirty: Option<[usize; 4]>,
-}
-
-pub struct Shared {
-    pub phase: Phase,
-    pub frame: Frame,
-    pub log: Vec<String>,
-    /// Text the remote desktop copied, waiting to be put on the local clipboard.
-    pub remote_clipboard: Option<String>,
-}
-
-impl Shared {
-    fn log(&mut self, line: impl Into<String>) {
-        self.log.push(line.into());
-        if self.log.len() > 300 {
-            self.log.drain(..50);
-        }
-    }
-}
-
 pub struct RdpSession {
     tx: mpsc::UnboundedSender<Input>,
     shared: Arc<Mutex<Shared>>,
@@ -122,12 +70,7 @@ pub struct RdpSession {
 impl RdpSession {
     pub fn spawn(params: Params, ctx: egui::Context) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
-        let shared = Arc::new(Mutex::new(Shared {
-            phase: Phase::Connecting,
-            frame: Frame::default(),
-            log: Vec::new(),
-            remote_clipboard: None,
-        }));
+        let shared = Arc::new(Mutex::new(Shared::default()));
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let (thread_tx, thread_shared) = (tx.clone(), shared.clone());
         thread::Builder::new().name("rdp".into()).spawn(move || {
@@ -160,10 +103,6 @@ impl Drop for RdpSession {
     fn drop(&mut self) {
         self.send(Input::Disconnect);
     }
-}
-
-fn log(shared: &Mutex<Shared>, line: impl Into<String>) {
-    shared.lock().unwrap().log(line);
 }
 
 /// Split `DOMAIN\user` so the domain typed with the username wins over the domain field.
@@ -725,45 +664,13 @@ fn clipboard_frame(
     Ok(vec![ActiveStageOutput::ResponseFrame(stage.process_svc_processor_messages(messages)?)])
 }
 
-/// Copy the changed part of the image (or all of it) into the frame the UI reads.
+/// Copy the changed part of the decoded desktop (or all of it) into the frame the UI reads.
 fn publish(shared: &Mutex<Shared>, image: &DecodedImage, region: Option<&InclusiveRectangle>) {
     let (w, h) = (usize::from(image.width()), usize::from(image.height()));
-    if w == 0 || h == 0 {
-        return;
-    }
-    let mut s = shared.lock().unwrap();
-    let f = &mut s.frame;
-    let full = [0, 0, w - 1, h - 1];
-    let [x0, y0, x1, y1] = if f.width != w || f.height != h {
-        f.width = w;
-        f.height = h;
-        f.pixels = vec![0; w * h * 4];
-        f.dirty = None;
-        full
-    } else {
-        match region {
-            Some(r) => [usize::from(r.left), usize::from(r.top), usize::from(r.right).min(w - 1), usize::from(r.bottom).min(h - 1)],
-            None => full,
-        }
-    };
-    if x0 > x1 || y0 > y1 {
-        return;
-    }
-    let data = image.data();
-    for y in y0..=y1 {
-        let (start, end) = ((y * w + x0) * 4, (y * w + x1 + 1) * 4);
-        let row = &mut f.pixels[start..end];
-        row.copy_from_slice(&data[start..end]);
-        row.as_chunks_mut::<4>().0.iter_mut().for_each(|px| px[3] = 255);
-    }
-    f.dirty = Some(union(f.dirty, [x0, y0, x1 - x0 + 1, y1 - y0 + 1]));
-}
-
-fn union(a: Option<[usize; 4]>, b: [usize; 4]) -> [usize; 4] {
-    let Some(a) = a else { return b };
-    let (x0, y0) = (a[0].min(b[0]), a[1].min(b[1]));
-    let (x1, y1) = ((a[0] + a[2]).max(b[0] + b[2]), (a[1] + a[3]).max(b[1] + b[3]));
-    [x0, y0, x1 - x0, y1 - y0]
+    let region = region.map(|r| {
+        [usize::from(r.left), usize::from(r.top), usize::from(r.right), usize::from(r.bottom)]
+    });
+    crate::screen::publish(shared, image.data(), w, h, region);
 }
 
 #[cfg(test)]
@@ -776,12 +683,6 @@ mod tests {
         assert_eq!(split_domain("CORP\\administrator", "OTHER"), ("administrator", "CORP"));
         assert_eq!(split_domain("administrator", "CORP"), ("administrator", "CORP"));
         assert_eq!(split_domain("admin@corp.example", ""), ("admin@corp.example", ""));
-    }
-
-    #[test]
-    fn dirty_areas_grow_to_cover_both() {
-        assert_eq!(union(None, [5, 5, 10, 10]), [5, 5, 10, 10]);
-        assert_eq!(union(Some([0, 0, 4, 4]), [10, 2, 5, 5]), [0, 0, 15, 7]);
     }
 
     #[test]
@@ -887,7 +788,7 @@ mod tests {
     #[test]
     fn certificate_policy() {
         let dir = std::env::temp_dir().join(format!("hostdeck-test-{}", uuid::Uuid::new_v4()));
-        let shared = Mutex::new(Shared { phase: Phase::Connecting, frame: Frame::default(), log: Vec::new(), remote_clipboard: None });
+        let shared = Mutex::new(Shared::default());
         let mut p = Params {
             host: "win01".into(),
             port: 3389,

@@ -10,9 +10,9 @@ use eframe::egui;
 
 use crate::model::{CertPolicy, ForwardKind, RdpAudio, RdpResolution, Session};
 
-/// Arguments for `ssh`. Authentication prompts stay in the terminal so host-key
-/// confirmation, OTP and keyboard-interactive logins work exactly as in OpenSSH.
-pub fn ssh_args(s: &Session, username: &str) -> Vec<String> {
+/// The `ssh` options of a session, without the host. `interactive` is false for the SFTP
+/// subsystem, which has no terminal and no remote command.
+fn ssh_options(s: &Session, username: &str, interactive: bool) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let o = &s.ssh;
     if s.port != 22 && s.port != 0 {
@@ -27,7 +27,7 @@ pub fn ssh_args(s: &Session, username: &str) -> Vec<String> {
     if !o.jump_host.trim().is_empty() {
         a.extend(["-J".into(), o.jump_host.trim().to_string()]);
     }
-    if o.x11_forwarding {
+    if o.x11_forwarding && interactive {
         a.push("-X".into());
     }
     if o.agent_forwarding {
@@ -54,14 +54,42 @@ pub fn ssh_args(s: &Session, username: &str) -> Vec<String> {
         }
     }
     a.extend(split_args(&o.extra_args));
-    if !o.remote_command.trim().is_empty() {
+    a
+}
+
+/// Arguments for `ssh`. Authentication prompts stay in the terminal so host-key
+/// confirmation, OTP and keyboard-interactive logins work exactly as in OpenSSH.
+pub fn ssh_args(s: &Session, username: &str) -> Vec<String> {
+    let mut a = ssh_options(s, username, true);
+    let command = s.ssh.remote_command.trim();
+    if !command.is_empty() {
         a.push("-t".into());
     }
     a.push(s.host.trim().to_string());
-    if !o.remote_command.trim().is_empty() {
-        a.push(o.remote_command.trim().to_string());
+    if !command.is_empty() {
+        a.push(command.to_string());
     }
     a
+}
+
+/// Arguments that run the SFTP subsystem of the same host over the system ssh client, so
+/// `~/.ssh/config`, keys, the agent, known_hosts and jump hosts all keep working. Without a
+/// password ssh is told to fail rather than wait for an answer it can never get.
+pub fn sftp_args(s: &Session, username: &str, have_password: bool) -> Vec<String> {
+    let mut a = ssh_options(s, username, false);
+    if have_password {
+        // One attempt, so a wrong saved password fails straight away.
+        a.extend(["-o".into(), "NumberOfPasswordPrompts=1".into()]);
+    } else {
+        a.extend(["-o".into(), "BatchMode=yes".into()]);
+    }
+    a.push(s.host.trim().to_string());
+    a.extend(["-s".into(), "sftp".into()]);
+    a
+}
+
+pub fn ssh_client() -> PathBuf {
+    std::env::var_os("HOSTDECK_SSH_CLIENT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("ssh"))
 }
 
 /// Arguments for `xfreerdp3`. The password is passed on stdin, never on the command line.
@@ -356,6 +384,27 @@ mod tests {
                 "db1.example.com", "htop"
             ]
         );
+    }
+
+    #[test]
+    fn sftp_runs_the_subsystem_with_the_session_options() {
+        let mut s = Session::new(Protocol::Ssh, "");
+        s.host = "db1".into();
+        s.port = 2222;
+        s.ssh.identity_file = "/keys/id".into();
+        s.ssh.x11_forwarding = true;
+        s.ssh.remote_command = "htop".into();
+        let a = sftp_args(&s, "admin", true);
+        assert_eq!(
+            a,
+            [
+                "-p", "2222", "-l", "admin", "-i", "/keys/id", "-o", "ServerAliveInterval=60", "-o",
+                "NumberOfPasswordPrompts=1", "db1", "-s", "sftp"
+            ],
+            "no terminal, no remote command and no X11 forwarding for a file transfer"
+        );
+        // Without a password ssh must fail instead of waiting for an answer.
+        assert!(sftp_args(&s, "admin", false).contains(&"BatchMode=yes".to_string()));
     }
 
     #[test]

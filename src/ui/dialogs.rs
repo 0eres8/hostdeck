@@ -60,6 +60,15 @@ pub struct CredentialManager {
     editing: Option<(Credential, String, bool)>,
 }
 
+/// What the password that is being asked for will be used for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum PromptFor {
+    /// A remote desktop or screen: RDP or VNC.
+    Screen,
+    /// A file transfer over SFTP.
+    Files,
+}
+
 pub struct PasswordPrompt {
     session: Session,
     username: String,
@@ -67,11 +76,25 @@ pub struct PasswordPrompt {
     remember: bool,
     tab: Option<u64>,
     focus: bool,
+    purpose: PromptFor,
 }
 
 impl PasswordPrompt {
     pub fn new(session: Session, username: String, tab: Option<u64>) -> Self {
-        Self { session, username, password: String::new(), remember: false, tab, focus: true }
+        Self {
+            session,
+            username,
+            password: String::new(),
+            remember: false,
+            tab,
+            focus: true,
+            purpose: PromptFor::Screen,
+        }
+    }
+
+    /// Ask for the password of a file transfer, which starts or restarts afterwards.
+    pub fn files(session: Session, username: String, tab: Option<u64>) -> Self {
+        Self { purpose: PromptFor::Files, ..Self::new(session, username, tab) }
     }
 }
 
@@ -182,7 +205,7 @@ fn editor_ui(ed: &mut Editor, ui: &mut egui::Ui, store: &Store, p: &Palette, key
 
     if ed.is_new {
         ui.horizontal(|ui| {
-            for proto in [Protocol::Ssh, Protocol::Rdp] {
+            for proto in crate::model::PROTOCOLS {
                 let before = ed.draft.protocol;
                 let label = format!("{}  {}", protocol_icon(proto), proto.label());
                 if ui.selectable_value(&mut ed.draft.protocol, proto, label).clicked() && before != proto
@@ -214,6 +237,7 @@ fn editor_ui(ed: &mut Editor, ui: &mut egui::Ui, store: &Store, p: &Palette, key
         EditorTab::Options => match ed.draft.protocol {
             Protocol::Ssh => ssh_tab(ed, ui, p),
             Protocol::Rdp => rdp_tab(ed, ui, p),
+            Protocol::Vnc => vnc_tab(ed, ui, p),
         },
         EditorTab::Notes => {
             ui.add(egui::TextEdit::multiline(&mut ed.draft.notes).desired_rows(8).desired_width(f32::INFINITY).hint_text("Notes about this host"));
@@ -248,10 +272,22 @@ fn general_tab(ed: &mut Editor, ui: &mut egui::Ui, store: &Store, p: &Palette) {
         let host_hint = match ed.draft.protocol {
             Protocol::Ssh => "server.example.com, 10.0.0.5 or an ~/.ssh/config alias",
             Protocol::Rdp => "server.example.com or 10.0.0.20",
+            Protocol::Vnc => "server.example.com or 10.0.0.30",
         };
         text_row(ui, "Host", &mut ed.draft.host, host_hint);
         ui.label("Port");
-        ui.add(egui::DragValue::new(&mut ed.draft.port).range(1..=65535));
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut ed.draft.port).range(1..=65535));
+            if ed.draft.protocol == Protocol::Vnc {
+                let display = ed.draft.port.saturating_sub(5900);
+                let text = if ed.draft.port >= 5900 && display < 100 {
+                    format!("display :{display}")
+                } else {
+                    "5900 is display :0".to_string()
+                };
+                hint(ui, p, &text);
+            }
+        });
         ui.end_row();
 
         ui.label("Folder");
@@ -302,7 +338,8 @@ fn login_tab(ed: &mut Editor, ui: &mut egui::Ui, store: &Store, p: &Palette, key
         });
         ui.end_row();
 
-        if ed.draft.credential.is_none() {
+        // A VNC server checks a password only; it has no user names.
+        if ed.draft.credential.is_none() && ed.draft.protocol != Protocol::Vnc {
             text_row(ui, "Username", &mut ed.draft.username, "Leave empty to use your local username or ssh config");
         }
         if ed.draft.protocol == Protocol::Rdp {
@@ -332,6 +369,11 @@ fn login_tab(ed: &mut Editor, ui: &mut egui::Ui, store: &Store, p: &Palette, key
             "SSH tries your keys and ssh-agent first. A saved password is typed automatically at the first password prompt; otherwise you are asked in the terminal.",
         ),
         Protocol::Rdp => hint(ui, p, "Without a saved password you are asked each time you connect."),
+        Protocol::Vnc => hint(
+            ui,
+            p,
+            "A VNC server checks the password only. Without a saved one you are asked each time you connect; leave it empty for a server without a password.",
+        ),
     }
     if store.credentials.is_empty() {
         hint(ui, p, "Tip: create shared credentials with the key button in the top bar and reuse them across sessions.");
@@ -401,6 +443,23 @@ fn ssh_tab(ed: &mut Editor, ui: &mut egui::Ui, p: &Palette) {
     form_grid(ui, "ssh-extra", |ui| {
         text_row(ui, "Extra ssh arguments", &mut o.extra_args, "-o StrictHostKeyChecking=ask");
     });
+}
+
+fn vnc_tab(ed: &mut Editor, ui: &mut egui::Ui, p: &Palette) {
+    let o = &mut ed.draft.vnc;
+    form_grid(ui, "vnc", |ui| {
+        ui.label("Screen");
+        ui.vertical(|ui| {
+            ui.checkbox(&mut o.view_only, format!("{}  View only, send no keyboard or mouse", icon::EYE));
+            ui.checkbox(&mut o.shared, "Let other viewers stay connected");
+            ui.checkbox(&mut o.clipboard, "Share copied text");
+        });
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    hint(ui, p, "The remote screen keeps the size the server gives it and is scaled to fit the tab.");
+    hint(ui, p, "Hostdeck speaks RFB with the ZRLE, CopyRect and Raw encodings and standard VNC password authentication, which x11vnc, TigerVNC, TightVNC, RealVNC and Vino all offer.");
+    hint(ui, p, "A server that only accepts VeNCrypt or TLS is not supported directly; tunnel it over an SSH session instead.");
 }
 
 fn rdp_tab(ed: &mut Editor, ui: &mut egui::Ui, p: &Palette) {
@@ -537,7 +596,11 @@ impl App {
             Outcome::Cancel => {}
             Outcome::Save | Outcome::SaveAndConnect => {
                 let s = ed.draft.clone();
-                if s.credential.is_none() && keyring_ok {
+                if s.credential.is_some() {
+                    // The session now logs in with a shared credential, so its own
+                    // password is never used again: do not leave it in the keyring.
+                    secrets::delete(&s.password_key());
+                } else if keyring_ok {
                     if s.save_password {
                         if ed.password_dirty || ed.is_new {
                             if ed.password.is_empty() {
@@ -722,12 +785,22 @@ impl App {
         let own_login = pr.session.credential.is_none();
         let resp = egui::Modal::new(Id::new("password")).show(ctx, |ui| {
             ui.set_width(420.0);
-            modal_title(ui, &p, protocol_icon(pr.session.protocol), &format!("Connect to {}", pr.session.display_name()));
+            let (glyph, what) = match pr.purpose {
+                PromptFor::Screen => (protocol_icon(pr.session.protocol), "Connect to"),
+                PromptFor::Files => (icon::FOLDERS, "Transfer files with"),
+            };
+            modal_title(ui, &p, glyph, &format!("{what} {}", pr.session.display_name()));
+            let vnc = pr.session.protocol == Protocol::Vnc && pr.purpose == PromptFor::Screen;
             form_grid(ui, "pw", |ui| {
-                ui.label("Username");
-                ui.add_enabled(own_login, egui::TextEdit::singleline(&mut pr.username).desired_width(f32::INFINITY));
-                ui.end_row();
-                text_row(ui, "Domain", &mut pr.session.rdp.domain, "Optional");
+                // A VNC server authenticates with a password only.
+                if !vnc {
+                    ui.label("Username");
+                    ui.add_enabled(own_login, egui::TextEdit::singleline(&mut pr.username).desired_width(f32::INFINITY));
+                    ui.end_row();
+                }
+                if pr.session.protocol == Protocol::Rdp {
+                    text_row(ui, "Domain", &mut pr.session.rdp.domain, "Optional");
+                }
                 ui.label("Password");
                 let r = ui.add(egui::TextEdit::singleline(&mut pr.password).password(true).desired_width(f32::INFINITY));
                 if pr.focus {
@@ -742,6 +815,10 @@ impl App {
             let saved = self.store.session(pr.session.id).is_some();
             if keyring_ok && own_login && saved {
                 ui.checkbox(&mut pr.remember, "Remember this password");
+            }
+            if vnc {
+                ui.add_space(4.0);
+                hint(ui, &p, "Leave the password empty if this server does not ask for one.");
             }
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -765,8 +842,11 @@ impl App {
                 }
                 self.save();
             }
-            let PasswordPrompt { session, username, password, tab, .. } = pr;
-            self.open_rdp(ctx, session, &username, password, tab);
+            let PasswordPrompt { session, username, password, tab, purpose, .. } = pr;
+            match purpose {
+                PromptFor::Screen => self.open_screen(ctx, session, &username, password, tab),
+                PromptFor::Files => self.open_files(ctx, session, Some(password), tab),
+            }
         } else if !(cancel || resp.should_close()) {
             self.prompt = Some(pr);
         }
@@ -786,10 +866,12 @@ impl App {
             ui.set_width(380.0);
             modal_title(ui, &p, icon::FOLDER_PLUS, &title);
             let r = ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("Folder name").desired_width(f32::INFINITY));
-            r.request_focus();
+            // Ask about Enter before taking focus back: requesting focus in the same frame
+            // would hide that the field just lost it.
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 done = true;
             }
+            r.request_focus();
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(primary("OK", &p)).clicked() {
@@ -801,7 +883,10 @@ impl App {
             });
         });
         let name = d.name.trim().replace('/', "-");
-        if done && !name.is_empty() {
+        if done && name.is_empty() {
+            // Keep the dialog open instead of closing it without doing anything.
+            self.folder_dialog = Some(d);
+        } else if done {
             match &d.mode {
                 FolderMode::Create { parent } => {
                     let path = join_folder(parent, &name);

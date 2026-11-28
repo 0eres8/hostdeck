@@ -2,7 +2,7 @@
 name = "hostdeck"
 version = "0.2.0"
 edition = "2024"
-description = "SSH and RDP connection manager"
+description = "SSH, RDP and VNC connection manager with SFTP file transfer"
 license = "MIT"
 repository = "https://github.com/0eres8/hostdeck"
 
@@ -18,12 +18,14 @@ ironrdp-tokio = { version = "0.10", features = ["reqwest-rustls-ring"] }
 keyring = "4.2.0"
 regex = "1.13.1"
 rfd = "0.17.2"
+russh-sftp = "4.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.11.1"
 shlex = "2.0.1"
-tokio = { version = "1", features = ["rt", "net", "sync", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "net", "sync", "macros", "time", "io-util", "process", "fs"] }
 toml = "1.1.8"
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
+vnc-rs = "0.6.1"
 
 [profile.release]
 strip = true
@@ -34,9 +36,10 @@ maintainer = "0eres8 <r.schrekker@prometrix.nl>"
 copyright = "2026, 0eres8"
 license-file = ["LICENSE", "0"]
 extended-description = """\
-Hostdeck organizes SSH and RDP connections in folders and opens SSH sessions in \
-tabs with a built-in terminal. Remote desktops open through FreeRDP. Passwords \
-are kept in the desktop keyring."""
+Hostdeck organizes SSH, RDP and VNC connections in folders and opens them in tabs: \
+SSH in a built-in terminal, Windows desktops and Linux screens in built-in RDP and \
+VNC clients, and the files of an SSH host over SFTP, with drag and drop. Remote \
+desktops can also open through FreeRDP. Passwords are kept in the desktop keyring."""
 section = "net"
 priority = "optional"
 # Graphics and input libraries are loaded at runtime, so they are listed explicitly.

@@ -22,6 +22,7 @@ pub fn protocol_icon(p: Protocol) -> &'static str {
     match p {
         Protocol::Ssh => icon::TERMINAL_WINDOW,
         Protocol::Rdp => icon::MONITOR,
+        Protocol::Vnc => icon::DESKTOP,
     }
 }
 
@@ -162,6 +163,10 @@ impl App {
         }
         if ui.button(format!("{}  New RDP session", icon::MONITOR)).clicked() {
             self.editor = Some(Editor::create(Session::new(Protocol::Rdp, folder)));
+            ui.close();
+        }
+        if ui.button(format!("{}  New VNC session", icon::DESKTOP)).clicked() {
+            self.editor = Some(Editor::create(Session::new(Protocol::Vnc, folder)));
             ui.close();
         }
     }
@@ -331,6 +336,11 @@ impl App {
         if ui.button(format!("{}  Connect", icon::SIGN_IN)).clicked() {
             let ctx = ui.ctx().clone();
             self.connect_id(&ctx, id);
+            ui.close();
+        }
+        if s.protocol == Protocol::Ssh && ui.button(format!("{}  Connect SCP/SFTP", icon::FOLDERS)).clicked() {
+            let ctx = ui.ctx().clone();
+            self.connect_files(&ctx, id);
             ui.close();
         }
         if ui.button(format!("{}  Edit…", icon::PENCIL_SIMPLE)).clicked() {

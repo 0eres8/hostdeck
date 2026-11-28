@@ -10,7 +10,8 @@ use super::theme::{self, session_color, Palette};
 use super::{App, TabKind};
 use crate::launch;
 use crate::model::{now_secs, Protocol, Session};
-use crate::rdp::{self, Phase};
+use crate::rdp;
+use crate::screen::{End, Phase};
 use crate::terminal::TerminalOptions;
 
 enum TabAction {
@@ -52,6 +53,7 @@ impl App {
                 match &mut self.tabs[index].kind {
                     TabKind::Terminal(t) => t.focus_requested = true,
                     TabKind::Desktop(d) => d.focus_requested = true,
+                    TabKind::Vnc(v) => v.focus_requested = true,
                     _ => {}
                 }
             }
@@ -59,6 +61,8 @@ impl App {
                 TabKind::Home => self.home(ui),
                 TabKind::Terminal(_) => self.terminal_view(ui, index),
                 TabKind::Desktop(_) => self.desktop_view(ui, index),
+                TabKind::Vnc(_) => self.vnc_view(ui, index),
+                TabKind::Files(_) => self.files_view(ui, index),
                 TabKind::Rdp(_) => self.rdp_view(ui, index),
             }
         });
@@ -149,7 +153,10 @@ impl App {
             return resp.clicked().then_some(TabAction::Activate(i));
         }
 
-        let glyph = protocol_icon(tab.session.protocol);
+        let glyph = match tab.kind {
+            TabKind::Files(_) => icon::FOLDERS,
+            _ => protocol_icon(tab.session.protocol),
+        };
         ui.painter().text(Pos2::new(rect.left() + 12.0, cy), Align2::LEFT_CENTER, glyph, FontId::proportional(15.0), accent);
         let text_color = if active { p.text } else { p.muted };
         ui.painter_at(rect.shrink(4.0)).text(Pos2::new(rect.left() + 34.0, cy), Align2::LEFT_CENTER, &title, font, text_color);
@@ -169,6 +176,10 @@ impl App {
             TabKind::Terminal(t) => format!("Closed (exit code {})", t.exit_code.unwrap_or(-1)),
             TabKind::Desktop(d) if d.phase() == Phase::Connecting => "Connecting".to_string(),
             TabKind::Desktop(_) if tab.is_live() => "Connected".to_string(),
+            TabKind::Vnc(v) if v.phase() == Phase::Connecting => "Connecting".to_string(),
+            TabKind::Vnc(_) if tab.is_live() => "Connected".to_string(),
+            TabKind::Files(f) if f.phase() == Phase::Connecting => "Opening the files".to_string(),
+            TabKind::Files(_) if tab.is_live() => "File transfer".to_string(),
             TabKind::Rdp(_) if tab.is_live() => "Remote desktop running".to_string(),
             _ => "Disconnected".to_string(),
         };
@@ -317,83 +328,140 @@ impl App {
         };
 
         let log = view.log_lines();
-        let mut reconnect = false;
-        let mut close = false;
-        let mut trust = None;
-        let mut new_password = false;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(48.0);
-            ui.vertical_centered(|ui| {
-                ui.set_max_width(620.0);
-                Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(14).inner_margin(Margin::same(28)).show(ui, |ui| {
-                    ui.set_width(560.0);
-                    ui.vertical_centered(|ui| {
-                        let glyph = if end.untrusted_cert.is_some() { icon::SHIELD_WARNING } else { icon::MONITOR };
-                        let color = if end.untrusted_cert.is_some() { p.danger } else { session_color(session.color) };
-                        ui.label(RichText::new(glyph).size(46.0).color(color));
-                        ui.label(RichText::new(session.display_name()).font(theme::semibold(20.0)));
-                        ui.label(RichText::new(session.endpoint()).color(p.muted));
-                        ui.add_space(12.0);
-                        ui.label(RichText::new(&end.headline).color(if end.normal { p.muted } else { p.danger }));
-                        if let Some(why) = &end.detail {
-                            ui.label(why);
+        let action = ended_screen(ui, &p, &session, &end, &log, tab_id, icon::MONITOR);
+        let ctx = ui.ctx().clone();
+        match action {
+            EndAction::Trust(fp) => {
+                let port = if session.port == 0 { 3389 } else { session.port };
+                match rdp::trust_certificate(&self.rdp_known_hosts(), session.host.trim(), port, &fp) {
+                    Ok(()) => self.reconnect(&ctx, index),
+                    Err(e) => self.toast_error(format!("Could not save the certificate: {e:#}")),
+                }
+            }
+            EndAction::NewPassword => {
+                let (username, _) = self.login_for(&session);
+                self.prompt = Some(PasswordPrompt::new(session, username, Some(tab_id)));
+            }
+            EndAction::Reconnect => self.reconnect(&ctx, index),
+            EndAction::Close => self.close_tab(index),
+            EndAction::None => {}
+        }
+    }
+
+    /// A remote screen inside the tab, shown by the built-in VNC client.
+    fn vnc_view(&mut self, ui: &mut egui::Ui, index: usize) {
+        let p = self.palette.clone();
+        let tab_id = self.tabs[index].id;
+        let session = self.tabs[index].session.clone();
+        let TabKind::Vnc(view) = &mut self.tabs[index].kind else { return };
+        let phase = view.phase();
+
+        let Phase::Ended(end) = phase else {
+            let mut disconnect = false;
+            let mut cad = false;
+            let mut refresh = false;
+            egui::Panel::top(egui::Id::new(("vnc-bar", tab_id)))
+                .frame(Frame::new().fill(p.surface).inner_margin(Margin::symmetric(12, 4)).stroke(Stroke::new(1.0, p.border)))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let connected = phase == Phase::Connected;
+                        let (dot, text) = if connected { (p.success, "Connected") } else { (p.muted, "Connecting…") };
+                        ui.label(RichText::new("●").size(10.0).color(dot));
+                        ui.label(RichText::new(text).size(12.5).color(p.muted));
+                        ui.label(RichText::new(session.endpoint()).size(12.5).color(p.muted));
+                        if session.vnc.view_only {
+                            ui.label(RichText::new(format!("{}  View only", icon::EYE)).size(12.5).color(p.accent))
+                                .on_hover_text("This session does not send keyboard or mouse input.");
                         }
-                        ui.add_space(14.0);
-                        ui.horizontal(|ui| {
-                            let w = if end.untrusted_cert.is_some() { 400.0 } else if end.normal { 230.0 } else { 370.0 };
-                            ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
-                            if let Some(fp) = &end.untrusted_cert {
-                                let btn = egui::Button::new(RichText::new(format!("{}  Trust and connect", icon::SHIELD_CHECK)).color(Color32::WHITE)).fill(p.danger);
-                                if ui.add(btn).clicked() {
-                                    trust = Some(fp.clone());
-                                }
-                            } else {
-                                let btn = egui::Button::new(RichText::new(format!("{}  Reconnect", icon::ARROW_CLOCKWISE)).color(Color32::WHITE)).fill(p.accent);
-                                if ui.add(btn).clicked() {
-                                    reconnect = true;
-                                }
-                                if !end.normal && ui.button(format!("{}  Other password…", icon::KEY)).clicked() {
-                                    new_password = true;
-                                }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+                            if ui.small_button(format!("{}  Disconnect", icon::X)).clicked() {
+                                disconnect = true;
                             }
-                            if ui.button("Close tab").clicked() {
-                                close = true;
+                            if ui
+                                .add_enabled(connected, egui::Button::new(format!("{}  Ctrl+Alt+Del", icon::KEYBOARD)).small())
+                                .on_hover_text("Send Ctrl+Alt+Del to the remote screen")
+                                .clicked()
+                            {
+                                cad = true;
+                            }
+                            if ui
+                                .add_enabled(connected, egui::Button::new(format!("{}  Refresh", icon::ARROW_CLOCKWISE)).small())
+                                .on_hover_text("Ask the server for the whole screen again")
+                                .clicked()
+                            {
+                                refresh = true;
                             }
                         });
                     });
-                    if !log.is_empty() {
-                        ui.add_space(12.0);
-                        egui::CollapsingHeader::new(RichText::new("Connection log").color(p.muted)).id_salt(("desktop-log", tab_id)).show(ui, |ui| {
-                            egui::ScrollArea::vertical().max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
-                                for line in &log {
-                                    ui.label(RichText::new(line).monospace().size(11.5).color(p.muted));
-                                }
-                            });
-                        });
-                    }
                 });
-            });
-        });
-        let ctx = ui.ctx().clone();
-        if let Some(fp) = trust {
-            let port = if session.port == 0 { 3389 } else { session.port };
-            match rdp::trust_certificate(&self.rdp_known_hosts(), session.host.trim(), port, &fp) {
-                Ok(()) => self.reconnect(&ctx, index),
-                Err(e) => self.toast_error(format!("Could not save the certificate: {e:#}")),
+            let rect = ui.available_rect_before_wrap();
+            view.ui(ui, p.bg);
+            if phase == Phase::Connecting {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("Connecting to {}…", session.display_name()),
+                    FontId::proportional(16.0),
+                    p.muted,
+                );
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
             }
-        } else if new_password {
-            let (username, _) = self.login_for(&session);
-            self.prompt = Some(PasswordPrompt::new(session, username, Some(tab_id)));
-        } else if reconnect {
-            self.reconnect(&ctx, index);
-        } else if close {
-            self.close_tab(index);
+            if cad {
+                view.ctrl_alt_del();
+            }
+            if refresh {
+                view.refresh();
+            }
+            if disconnect {
+                view.disconnect();
+            }
+            return;
+        };
+
+        let log = view.log_lines();
+        let action = ended_screen(ui, &p, &session, &end, &log, tab_id, icon::DESKTOP);
+        let ctx = ui.ctx().clone();
+        match action {
+            EndAction::NewPassword => {
+                let (username, _) = self.login_for(&session);
+                self.prompt = Some(PasswordPrompt::new(session, username, Some(tab_id)));
+            }
+            EndAction::Reconnect => self.reconnect(&ctx, index),
+            EndAction::Close => self.close_tab(index),
+            _ => {}
+        }
+    }
+
+    /// Files on the remote computer, over SFTP.
+    fn files_view(&mut self, ui: &mut egui::Ui, index: usize) {
+        let p = self.palette.clone();
+        let tab_id = self.tabs[index].id;
+        let session = self.tabs[index].session.clone();
+        let TabKind::Files(view) = &mut self.tabs[index].kind else { return };
+        let phase = view.phase();
+        let Phase::Ended(end) = phase else {
+            view.ui(ui, &p, &session);
+            return;
+        };
+        let log = view.log_lines();
+        let action = ended_screen(ui, &p, &session, &end, &log, tab_id, icon::FOLDERS);
+        let ctx = ui.ctx().clone();
+        match action {
+            EndAction::NewPassword => {
+                let (username, _) = self.login_for(&session);
+                self.prompt = Some(PasswordPrompt::files(session, username, Some(tab_id)));
+            }
+            EndAction::Reconnect => self.reconnect(&ctx, index),
+            EndAction::Close => self.close_tab(index),
+            _ => {}
         }
     }
 
     fn rdp_view(&mut self, ui: &mut egui::Ui, index: usize) {
         let p = self.palette.clone();
         let tab = &mut self.tabs[index];
+        let tab_id = tab.id;
         let session = tab.session.clone();
         let TabKind::Rdp(rdp) = &mut tab.kind else { return };
         let exit = rdp.process.as_mut().and_then(|proc| proc.poll());
@@ -459,7 +527,7 @@ impl App {
                     });
                     if !log.is_empty() {
                         ui.add_space(12.0);
-                        egui::CollapsingHeader::new(RichText::new("FreeRDP log").color(p.muted)).id_salt(("rdplog", index)).show(ui, |ui| {
+                        egui::CollapsingHeader::new(RichText::new("FreeRDP log").color(p.muted)).id_salt(("rdplog", tab_id)).show(ui, |ui| {
                             egui::ScrollArea::vertical().max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
                                 for line in log.iter().rev().take(200).rev() {
                                     ui.label(RichText::new(line).monospace().size(11.5).color(p.muted));
@@ -503,9 +571,10 @@ impl App {
                     ui.label(RichText::new("Your SSH and remote desktop connections, in one place.").color(p.muted));
                     ui.add_space(20.0);
 
-                    let actions: [(&str, &str, &str, u8); 4] = [
-                        (icon::TERMINAL_WINDOW, "New SSH session", "Keys, jump hosts and tunnels", 0),
+                    let actions: [(&str, &str, &str, u8); 5] = [
+                        (icon::TERMINAL_WINDOW, "New SSH session", "Keys, tunnels and file transfer", 0),
                         (icon::MONITOR, "New RDP session", "Windows desktops in a tab", 1),
+                        (icon::DESKTOP, "New VNC session", "Linux screens in a tab", 4),
                         (icon::DOWNLOAD_SIMPLE, "Import MobaXterm", "Bring your .mxtsessions export", 2),
                         (icon::FILE_ARROW_UP, "Import ~/.ssh/config", "Every Host alias as a session", 3),
                     ];
@@ -517,6 +586,7 @@ impl App {
                                     0 => self.editor = Some(Editor::create(Session::new(Protocol::Ssh, ""))),
                                     1 => self.editor = Some(Editor::create(Session::new(Protocol::Rdp, ""))),
                                     2 => self.import = Some(ImportDialog::new(ImportKind::MobaXterm)),
+                                    4 => self.editor = Some(Editor::create(Session::new(Protocol::Vnc, ""))),
                                     _ => self.import = Some(ImportDialog::new(ImportKind::SshConfig)),
                                 }
                             }
@@ -574,6 +644,85 @@ impl App {
             self.connect_id(&ctx, id);
         }
     }
+}
+
+/// What the user chose on the card that a finished session shows.
+enum EndAction {
+    None,
+    Reconnect,
+    Close,
+    /// Trust this server certificate fingerprint and connect again.
+    Trust(String),
+    NewPassword,
+}
+
+/// The card shown in a tab whose remote session has ended, with the reason, the log and
+/// the ways out: reconnect, another password, trust a certificate, or close the tab.
+fn ended_screen(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    session: &Session,
+    end: &End,
+    log: &[String],
+    tab_id: u64,
+    glyph: &str,
+) -> EndAction {
+    let mut action = EndAction::None;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(48.0);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(620.0);
+            Frame::new().fill(p.surface).stroke(Stroke::new(1.0, p.border)).corner_radius(14).inner_margin(Margin::same(28)).show(ui, |ui| {
+                ui.set_width(560.0);
+                ui.vertical_centered(|ui| {
+                    let untrusted = end.untrusted_cert.is_some();
+                    let glyph = if untrusted { icon::SHIELD_WARNING } else { glyph };
+                    let color = if untrusted { p.danger } else { session_color(session.color) };
+                    ui.label(RichText::new(glyph).size(46.0).color(color));
+                    ui.label(RichText::new(session.display_name()).font(theme::semibold(20.0)));
+                    ui.label(RichText::new(session.endpoint()).color(p.muted));
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(&end.headline).color(if end.normal { p.muted } else { p.danger }));
+                    if let Some(why) = &end.detail {
+                        ui.label(why);
+                    }
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        let w = if untrusted { 400.0 } else if end.normal { 230.0 } else { 370.0 };
+                        ui.add_space((ui.available_width() - w).max(0.0) / 2.0);
+                        if let Some(fp) = &end.untrusted_cert {
+                            let btn = egui::Button::new(RichText::new(format!("{}  Trust and connect", icon::SHIELD_CHECK)).color(Color32::WHITE)).fill(p.danger);
+                            if ui.add(btn).clicked() {
+                                action = EndAction::Trust(fp.clone());
+                            }
+                        } else {
+                            let btn = egui::Button::new(RichText::new(format!("{}  Reconnect", icon::ARROW_CLOCKWISE)).color(Color32::WHITE)).fill(p.accent);
+                            if ui.add(btn).clicked() {
+                                action = EndAction::Reconnect;
+                            }
+                            if !end.normal && ui.button(format!("{}  Other password…", icon::KEY)).clicked() {
+                                action = EndAction::NewPassword;
+                            }
+                        }
+                        if ui.button("Close tab").clicked() {
+                            action = EndAction::Close;
+                        }
+                    });
+                });
+                if !log.is_empty() {
+                    ui.add_space(12.0);
+                    egui::CollapsingHeader::new(RichText::new("Connection log").color(p.muted)).id_salt(("session-log", tab_id)).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
+                            for line in log.iter().rev().take(200).rev() {
+                                ui.label(RichText::new(line).monospace().size(11.5).color(p.muted));
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    });
+    action
 }
 
 fn section(ui: &mut egui::Ui, p: &Palette, glyph: &str, title: &str) {
