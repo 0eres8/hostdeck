@@ -202,12 +202,10 @@ cargo deb                      # reads [package.metadata.deb] in Cargo.toml
 connect, the importers, command-line building, RDP exit-code and certificate logic, VNC
 drawing and keysyms, SFTP paths and sizes, terminal keys.
 
-Two of them do real work locally:
-
-- **`sftp::tests::transfers_files_through_a_real_sftp_server`** drives the whole transfer
-  engine against OpenSSH's own `sftp-server` (listing, uploading a file and a folder,
-  downloading, renaming, deleting). It skips itself when `sftp-server` is not installed.
-- **`screen`, `vnc` and `rdp` unit tests** cover the framebuffer maths without a server.
+One of them moves real files: **`sftp::tests::transfers_files_through_a_real_sftp_server`**
+drives the whole transfer engine against OpenSSH's own `sftp-server` — listing, uploading a
+file and a folder, downloading, renaming and deleting — in a temporary directory. It skips
+itself when `sftp-server` is not installed.
 
 Three tests are marked `#[ignore]` because they need a real server:
 
